@@ -1,0 +1,436 @@
+#!/usr/bin/env bash
+#
+# fpp-audit — SSH-based security/health/config audit for a Falcon Player (FPP) host.
+#
+# FPP (https://github.com/FalconChristmas/fpp) runs on Raspberry Pi / BeagleBone and
+# drives pixel/light shows. This script logs in over SSH, runs a read-only audit on
+# the device, and writes a timestamped report locally with a PASS/WARN/FAIL summary.
+#
+# It is read-only: it never changes config on the device. The remote checks degrade
+# gracefully when a command, file, or sudo right is missing.
+#
+# Usage:
+#   ./fpp-audit [user@]HOST [options] [-- <extra ssh args>]
+#
+# Examples:
+#   ./fpp-audit manor                      # audit host "manor" as user fpp
+#   ./fpp-audit fpp@manor.local -p 22      # explicit user + port
+#   ./fpp-audit manor -i ~/.ssh/fpp_ed25519
+#   ./fpp-audit manor -- -o StrictHostKeyChecking=accept-new
+#
+# Options:
+#   -u USER        SSH user (default: fpp; ignored if HOST already has user@)
+#   -p PORT        SSH port (default: 22)
+#   -i IDENTITY    SSH identity (private key) file
+#   -o DIR         Output directory for the report (default: current directory)
+#   --no-color     Disable ANSI colour in terminal output
+#   -h, --help     Show this help and exit
+#
+# Exit status: 0 if no FAIL findings, 1 if any FAIL, 2 on a connection/usage error.
+
+set -u
+set -o pipefail
+
+SCRIPT_NAME=$(basename "$0")
+
+usage() {
+  sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'
+  exit "${1:-0}"
+}
+
+# ---- parse local arguments -------------------------------------------------
+SSH_USER="fpp"
+SSH_PORT="22"
+IDENTITY=""
+OUT_DIR="."
+USE_COLOR=1
+HOST=""
+EXTRA_SSH=()
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -h|--help) usage 0 ;;
+    -u) SSH_USER="${2:?-u needs a value}"; shift 2 ;;
+    -p) SSH_PORT="${2:?-p needs a value}"; shift 2 ;;
+    -i) IDENTITY="${2:?-i needs a value}"; shift 2 ;;
+    -o) OUT_DIR="${2:?-o needs a value}"; shift 2 ;;
+    --no-color) USE_COLOR=0; shift ;;
+    --) shift; EXTRA_SSH=("$@"); break ;;
+    -*) echo "$SCRIPT_NAME: unknown option: $1" >&2; usage 2 ;;
+    *)
+      if [ -z "$HOST" ]; then HOST="$1"; else
+        echo "$SCRIPT_NAME: unexpected argument: $1" >&2; usage 2
+      fi
+      shift ;;
+  esac
+done
+
+[ -n "$HOST" ] || { echo "$SCRIPT_NAME: missing HOST" >&2; usage 2; }
+command -v ssh >/dev/null 2>&1 || { echo "$SCRIPT_NAME: 'ssh' client not found in PATH" >&2; exit 2; }
+
+# Honour user@host in the positional argument.
+TARGET="$HOST"
+case "$HOST" in
+  *@*) TARGET="$HOST" ;;
+  *)   TARGET="${SSH_USER}@${HOST}" ;;
+esac
+HOST_ONLY="${HOST##*@}"
+
+SSH_ARGS=(-p "$SSH_PORT"
+  -o ConnectTimeout=10
+  -o BatchMode=no
+  -o LogLevel=ERROR)
+[ -n "$IDENTITY" ] && SSH_ARGS+=(-i "$IDENTITY")
+[ "${#EXTRA_SSH[@]}" -gt 0 ] && SSH_ARGS+=("${EXTRA_SSH[@]}")
+
+mkdir -p "$OUT_DIR" 2>/dev/null || { echo "$SCRIPT_NAME: cannot create output dir: $OUT_DIR" >&2; exit 2; }
+STAMP=$(date +%Y%m%d-%H%M%S)
+REPORT="${OUT_DIR%/}/fpp-audit-${HOST_ONLY//[^A-Za-z0-9._-]/_}-${STAMP}.txt"
+
+# ---- remote audit script ---------------------------------------------------
+# This runs ON the FPP device. Keep it POSIX-sh compatible; FPP's default
+# shell is bash but we avoid bashisms so it survives dash too.
+read -r -d '' REMOTE_SCRIPT <<'REMOTE'
+# emit helpers — every finding is one line: LEVEL\tSECTION\tMESSAGE
+emit() { printf '%s\t%s\t%s\n' "$1" "$2" "$3"; }
+pass() { emit PASS "$1" "$2"; }
+warn() { emit WARN "$1" "$2"; }
+fail() { emit FAIL "$1" "$2"; }
+info() { emit INFO "$1" "$2"; }
+have() { command -v "$1" >/dev/null 2>&1; }
+# run a command as root if we can do so non-interactively, else plain.
+asroot() {
+  if [ "$(id -u)" = "0" ]; then "$@";
+  elif sudo -n true 2>/dev/null; then sudo -n "$@";
+  else return 127; fi
+}
+trim() { printf '%s' "$1" | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'; }
+
+printf '======== FPP AUDIT (remote) ========\n'
+printf 'collected: %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null)"
+printf 'host: %s   user: %s   uid: %s\n' "$(hostname 2>/dev/null)" "$(id -un 2>/dev/null)" "$(id -u)"
+if sudo -n true 2>/dev/null; then printf 'sudo: passwordless sudo available (root checks enabled)\n'
+elif [ "$(id -u)" = 0 ]; then printf 'sudo: running as root\n'
+else printf 'sudo: NOT available non-interactively (some checks limited)\n'; fi
+printf '====================================\n\n'
+
+# =====================================================================
+# CONFIG / INVENTORY
+# =====================================================================
+printf '#### CONFIG / INVENTORY ####\n'
+
+# -- FPP version & platform
+FPPVER=""
+if [ -d /opt/fpp ] && have git; then
+  FPPVER=$(git -C /opt/fpp describe --tags 2>/dev/null)
+  BR=$(git -C /opt/fpp rev-parse --abbrev-ref HEAD 2>/dev/null)
+  SHA=$(git -C /opt/fpp rev-parse --short HEAD 2>/dev/null)
+fi
+if [ -z "$FPPVER" ] && [ -r /opt/fpp/www/index.php ]; then
+  FPPVER=$(grep -m1 -oE 'Version[^<]*' /opt/fpp/www/index.php 2>/dev/null)
+fi
+if have curl; then
+  APIVER=$(curl -fsS --max-time 5 http://localhost/api/fppd/version 2>/dev/null)
+  [ -n "$APIVER" ] && info CONFIG "FPP API version: $(trim "$APIVER")"
+fi
+if [ -n "$FPPVER" ]; then info CONFIG "FPP version: ${FPPVER} (branch ${BR:-?} ${SHA:-})"
+else warn CONFIG "FPP not detected at /opt/fpp (is this a Falcon Player host?)"; fi
+
+if [ -r /etc/os-release ]; then
+  . /etc/os-release 2>/dev/null
+  info CONFIG "OS: ${PRETTY_NAME:-unknown}"
+fi
+info CONFIG "Kernel: $(uname -srm 2>/dev/null)"
+if [ -r /proc/device-tree/model ]; then
+  info CONFIG "Board: $(tr -d '\0' < /proc/device-tree/model 2>/dev/null)"
+fi
+
+# -- FPP mode (player / remote / master / bridge)
+SETTINGS=/home/fpp/media/settings
+if [ -r "$SETTINGS" ]; then
+  MODE=$(grep -E '^fppMode' "$SETTINGS" 2>/dev/null | head -1 | cut -d= -f2-)
+  [ -n "$MODE" ] && info CONFIG "FPP mode:$MODE"
+fi
+
+# -- Plugins
+PLUGDIR=/home/fpp/media/plugins
+if [ -d "$PLUGDIR" ]; then
+  PLUGS=$(find "$PLUGDIR" -maxdepth 1 -mindepth 1 -type d -printf '%f ' 2>/dev/null)
+  if [ -n "$PLUGS" ]; then info CONFIG "Plugins installed: $PLUGS"
+  else info CONFIG "Plugins installed: (none)"; fi
+fi
+
+# -- Channel outputs / universes
+CODIR=/home/fpp/media/config
+if [ -d "$CODIR" ]; then
+  COFILES=$(find "$CODIR" -maxdepth 1 -name 'co-*' -printf '%f ' 2>/dev/null)
+  [ -n "$COFILES" ] && info CONFIG "Channel-output config files: $COFILES"
+  if have curl; then
+    NU=$(curl -fsS --max-time 5 http://localhost/api/channel/output/universeOutputs 2>/dev/null | grep -oE '"active":[0-9]' | grep -c '1')
+    [ -n "$NU" ] && [ "$NU" -gt 0 ] 2>/dev/null && info CONFIG "Active E1.31/DDP universes: $NU"
+  fi
+fi
+
+# -- Schedule / playlists
+if [ -d /home/fpp/media/playlists ]; then
+  NP=$(find /home/fpp/media/playlists -maxdepth 1 -name '*.json' 2>/dev/null | wc -l)
+  info CONFIG "Playlists: $NP"
+fi
+if [ -r /home/fpp/media/schedule ]; then
+  NS=$(grep -cvE '^\s*#|^\s*$' /home/fpp/media/schedule 2>/dev/null)
+  info CONFIG "Schedule entries: ${NS:-0}"
+fi
+
+printf '\n'
+
+# =====================================================================
+# HEALTH / RELIABILITY
+# =====================================================================
+printf '#### HEALTH / RELIABILITY ####\n'
+
+# -- fppd service
+if have systemctl; then
+  ST=$(systemctl is-active fppd 2>/dev/null)
+  EN=$(systemctl is-enabled fppd 2>/dev/null)
+  case "$ST" in
+    active) pass HEALTH "fppd service is active (enabled=$EN)" ;;
+    "")     if pgrep -x fppd >/dev/null 2>&1; then pass HEALTH "fppd running (no systemd unit)";
+            else fail HEALTH "fppd not active and no fppd process found"; fi ;;
+    *)      fail HEALTH "fppd service state=$ST (enabled=$EN)" ;;
+  esac
+elif pgrep -x fppd >/dev/null 2>&1; then
+  pass HEALTH "fppd process running"
+else
+  warn HEALTH "could not determine fppd status"
+fi
+
+# -- uptime / load
+if [ -r /proc/loadavg ]; then
+  LA=$(cut -d' ' -f1-3 /proc/loadavg)
+  NC=$(nproc 2>/dev/null || echo 1)
+  info HEALTH "Load (1/5/15m): $LA   cores: $NC"
+  L1=$(cut -d' ' -f1 /proc/loadavg | cut -d. -f1)
+  if [ "${L1:-0}" -gt $(( NC * 2 )) ] 2>/dev/null; then warn HEALTH "1m load ${LA%% *} exceeds 2x core count ($NC)"; fi
+fi
+have uptime && info HEALTH "Uptime:$(uptime 2>/dev/null | sed 's/.*up/ up/; s/,  *load.*//')"
+
+# -- memory
+if [ -r /proc/meminfo ]; then
+  MT=$(awk '/MemTotal/{print $2}' /proc/meminfo)
+  MA=$(awk '/MemAvailable/{print $2}' /proc/meminfo)
+  if [ -n "$MT" ] && [ -n "$MA" ] && [ "$MT" -gt 0 ]; then
+    PCT=$(( (MT - MA) * 100 / MT ))
+    info HEALTH "Memory used: ${PCT}% ($(( (MT-MA)/1024 ))MB of $(( MT/1024 ))MB)"
+    [ "$PCT" -ge 90 ] && warn HEALTH "memory usage high: ${PCT}%"
+  fi
+fi
+
+# -- disk / SD card
+if have df; then
+  df -P / /home/fpp/media 2>/dev/null | awk 'NR>1{print $6": "$5" used ("$4" KB free)"}' | while read -r line; do
+    USEP=$(printf '%s' "$line" | grep -oE '[0-9]+% used' | grep -oE '[0-9]+')
+    if [ "${USEP:-0}" -ge 90 ] 2>/dev/null; then printf 'FAIL\tHEALTH\tdisk %s\n' "$line";
+    elif [ "${USEP:-0}" -ge 80 ] 2>/dev/null; then printf 'WARN\tHEALTH\tdisk %s\n' "$line";
+    else printf 'INFO\tHEALTH\tdisk %s\n' "$line"; fi
+  done
+fi
+# read-only root filesystem is a common FPP failure (SD corruption protection flips it)
+if grep -qE ' / .*\bro\b' /proc/mounts 2>/dev/null; then
+  fail HEALTH "root filesystem is mounted READ-ONLY (possible SD corruption / safe mode)"
+fi
+
+# -- Raspberry Pi throttling / undervoltage / temperature
+if have vcgencmd; then
+  TH=$(vcgencmd get_throttled 2>/dev/null | cut -d= -f2)
+  if [ -n "$TH" ]; then
+    if [ "$TH" = "0x0" ]; then pass HEALTH "Pi throttling flags clear ($TH)"
+    else
+      # bit0 undervolt now, bit16 undervolt occurred, bit2 throttled now, bit18 throttled occurred
+      MSG="throttle flags $TH:"
+      case "$TH" in *[13579bdf]) MSG="$MSG under-voltage NOW;";; esac
+      fail HEALTH "$MSG check PSU/cable & cooling"
+    fi
+  fi
+  TMP=$(vcgencmd measure_temp 2>/dev/null | grep -oE '[0-9.]+')
+  if [ -n "$TMP" ]; then
+    info HEALTH "SoC temperature: ${TMP}C"
+    TI=$(printf '%s' "$TMP" | cut -d. -f1)
+    [ "${TI:-0}" -ge 80 ] 2>/dev/null && warn HEALTH "SoC temperature high: ${TMP}C"
+  fi
+elif [ -r /sys/class/thermal/thermal_zone0/temp ]; then
+  RT=$(cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null)
+  [ -n "$RT" ] && info HEALTH "CPU temperature: $(( RT / 1000 ))C"
+fi
+
+# -- time sync
+if have timedatectl; then
+  SYNC=$(timedatectl show -p NTPSynchronized --value 2>/dev/null)
+  TZ=$(timedatectl show -p Timezone --value 2>/dev/null)
+  if [ "$SYNC" = "yes" ]; then pass HEALTH "clock NTP-synced (tz $TZ)"
+  elif [ -n "$SYNC" ]; then warn HEALTH "clock NOT NTP-synced (tz $TZ) — schedules may drift"
+  fi
+fi
+
+# -- recent errors in FPP logs
+LOGDIR=/home/fpp/media/logs
+if [ -d "$LOGDIR" ]; then
+  ERRN=$(grep -riE 'error|segfault|fatal|cannot|failed' "$LOGDIR"/fppd*.log 2>/dev/null | tail -200 | wc -l)
+  if [ "${ERRN:-0}" -gt 0 ]; then warn HEALTH "$ERRN error-like lines in recent fppd logs (see $LOGDIR)"
+  else pass HEALTH "no error-like lines in recent fppd logs"; fi
+fi
+# kernel-level SD/IO errors
+if have dmesg && asroot true 2>/dev/null; then
+  IOERR=$(asroot dmesg 2>/dev/null | grep -ciE 'mmc.*error|I/O error|EXT4-fs error')
+  [ "${IOERR:-0}" -gt 0 ] 2>/dev/null && fail HEALTH "$IOERR SD/IO/filesystem errors in kernel log (failing SD card?)"
+fi
+
+printf '\n'
+
+# =====================================================================
+# SECURITY
+# =====================================================================
+printf '#### SECURITY ####\n'
+
+# -- pending OS updates
+if have apt-get; then
+  if UPD=$(asroot apt-get -s upgrade 2>/dev/null); then
+    NUP=$(printf '%s' "$UPD" | grep -c '^Inst ')
+    SEC=$(printf '%s' "$UPD" | grep -c -i 'security')
+    if [ "${NUP:-0}" -eq 0 ]; then pass SECURITY "no pending apt package upgrades"
+    elif [ "${SEC:-0}" -gt 0 ]; then fail SECURITY "$NUP pending upgrades incl. ~$SEC security-related"
+    else warn SECURITY "$NUP pending package upgrades"; fi
+  else
+    info SECURITY "apt upgrade simulation needs sudo — skipped"
+  fi
+fi
+
+# -- SSH daemon hardening
+SSHD=/etc/ssh/sshd_config
+read_sshd() { asroot grep -hiE "^[[:space:]]*$1" "$SSHD" /etc/ssh/sshd_config.d/*.conf 2>/dev/null | tail -1; }
+if asroot test -r "$SSHD" 2>/dev/null || [ -r "$SSHD" ]; then
+  PRL=$(read_sshd PermitRootLogin | awk '{print tolower($2)}')
+  PWA=$(read_sshd PasswordAuthentication | awk '{print tolower($2)}')
+  case "$PRL" in
+    no|prohibit-password|without-password) pass SECURITY "sshd PermitRootLogin=$PRL" ;;
+    yes) fail SECURITY "sshd PermitRootLogin=yes (root login over SSH allowed)" ;;
+    "") info SECURITY "sshd PermitRootLogin not set (distro default)" ;;
+    *) info SECURITY "sshd PermitRootLogin=$PRL" ;;
+  esac
+  case "$PWA" in
+    no) pass SECURITY "sshd PasswordAuthentication=no (key-only)" ;;
+    yes) warn SECURITY "sshd PasswordAuthentication=yes — DEFAULT fpp/falcon login may work; set a key & disable passwords" ;;
+    *) info SECURITY "sshd PasswordAuthentication not explicitly set" ;;
+  esac
+else
+  info SECURITY "cannot read sshd_config (need sudo)"
+fi
+
+# -- default credentials hint (we cannot test the password from inside safely)
+if id fpp >/dev/null 2>&1; then
+  # has the fpp user changed from the default password? check shadow age if we can.
+  if asroot test -r /etc/shadow 2>/dev/null; then
+    SLINE=$(asroot grep '^fpp:' /etc/shadow 2>/dev/null)
+    HASH=$(printf '%s' "$SLINE" | cut -d: -f2)
+    case "$HASH" in
+      ""|"*"|"!") info SECURITY "user 'fpp' has no/locked password (key-only) — good" ;;
+      *) warn SECURITY "user 'fpp' has a password set — verify it is NOT the default 'falcon'" ;;
+    esac
+  else
+    warn SECURITY "default FPP credentials are fpp/falcon — confirm they were changed"
+  fi
+fi
+
+# -- FPP web UI authentication
+if [ -r "$SETTINGS" ]; then
+  UIPW=$(grep -E '^password' "$SETTINGS" 2>/dev/null | head -1 | cut -d= -f2- | tr -d ' "')
+  REQAUTH=$(grep -iE '^requireLogin|^uiLevel' "$SETTINGS" 2>/dev/null | head -1)
+  if [ -n "$UIPW" ]; then pass SECURITY "FPP web UI password is set"
+  else warn SECURITY "FPP web UI has NO password — anyone on the LAN can control it"; fi
+fi
+
+# -- listening services
+if have ss; then
+  LISTEN=$(asroot ss -tulpnH 2>/dev/null || ss -tulnH 2>/dev/null)
+  if [ -n "$LISTEN" ]; then
+    # count non-loopback listeners
+    EXT=$(printf '%s\n' "$LISTEN" | awk '{print $5}' | grep -vE '127\.0\.0\.1|::1|^[*]:' | grep -cE ':[0-9]+$')
+    NL=$(printf '%s\n' "$LISTEN" | grep -c .)
+    info SECURITY "listening sockets: $NL total"
+    printf '%s\n' "$LISTEN" | awk '{print "    "$1" "$5}' | sort -u | while read -r l; do
+      printf 'INFO\tSECURITY\tlisten %s\n' "$l"
+    done
+  fi
+else
+  info SECURITY "ss not available — listener enumeration skipped"
+fi
+
+# -- firewall
+if have ufw && asroot true 2>/dev/null; then
+  UFW=$(asroot ufw status 2>/dev/null | head -1)
+  case "$UFW" in
+    *active*) pass SECURITY "ufw firewall active" ;;
+    *) info SECURITY "ufw present but inactive (FPP is typically LAN-only; acceptable on trusted VLAN)" ;;
+  esac
+fi
+
+# -- failed SSH logins
+if have journalctl && asroot true 2>/dev/null; then
+  FL=$(asroot journalctl -u ssh -u sshd --since '-7 days' 2>/dev/null | grep -ciE 'failed password|invalid user')
+  [ "${FL:-0}" -gt 50 ] 2>/dev/null && warn SECURITY "$FL failed SSH logins in last 7 days (brute-force noise — restrict exposure)"
+  [ "${FL:-0}" -gt 0 ] 2>/dev/null && [ "${FL:-0}" -le 50 ] && info SECURITY "$FL failed SSH logins in last 7 days"
+fi
+
+printf '\n#### END ####\n'
+REMOTE
+
+# ---- run it ----------------------------------------------------------------
+echo "$SCRIPT_NAME: connecting to $TARGET (port $SSH_PORT) ..." >&2
+RAW=$(ssh "${SSH_ARGS[@]}" "$TARGET" 'bash -s' <<<"$REMOTE_SCRIPT" 2>"${REPORT}.err")
+SSH_RC=$?
+
+if [ $SSH_RC -ne 0 ] && [ -z "$RAW" ]; then
+  echo "$SCRIPT_NAME: SSH connection/exec failed (rc=$SSH_RC)." >&2
+  [ -s "${REPORT}.err" ] && sed 's/^/  ssh: /' "${REPORT}.err" >&2
+  rm -f "${REPORT}.err"
+  exit 2
+fi
+
+# ---- colourise + summarise -------------------------------------------------
+if [ "$USE_COLOR" = 1 ] && [ -t 1 ]; then
+  C_RESET=$'\033[0m'; C_PASS=$'\033[32m'; C_WARN=$'\033[33m'; C_FAIL=$'\033[31m'; C_INFO=$'\033[36m'; C_HEAD=$'\033[1m'
+else
+  C_RESET=""; C_PASS=""; C_WARN=""; C_FAIL=""; C_INFO=""; C_HEAD=""
+fi
+
+n_pass=0; n_warn=0; n_fail=0
+{
+  printf '# FPP audit report for %s\n' "$TARGET"
+  printf '# generated %s by %s\n\n' "$(date '+%Y-%m-%d %H:%M:%S %Z')" "$SCRIPT_NAME"
+} > "$REPORT"
+
+while IFS= read -r line; do
+  case "$line" in
+    PASS$'\t'*) n_pass=$((n_pass+1)); sec=${line#PASS$'\t'}; msg=${sec#*$'\t'}; sec=${sec%%$'\t'*}
+      printf '%s[PASS]%s %-9s %s\n' "$C_PASS" "$C_RESET" "$sec" "$msg"
+      printf '[PASS] %-9s %s\n' "$sec" "$msg" >> "$REPORT" ;;
+    WARN$'\t'*) n_warn=$((n_warn+1)); sec=${line#WARN$'\t'}; msg=${sec#*$'\t'}; sec=${sec%%$'\t'*}
+      printf '%s[WARN]%s %-9s %s\n' "$C_WARN" "$C_RESET" "$sec" "$msg"
+      printf '[WARN] %-9s %s\n' "$sec" "$msg" >> "$REPORT" ;;
+    FAIL$'\t'*) n_fail=$((n_fail+1)); sec=${line#FAIL$'\t'}; msg=${sec#*$'\t'}; sec=${sec%%$'\t'*}
+      printf '%s[FAIL]%s %-9s %s\n' "$C_FAIL" "$C_RESET" "$sec" "$msg"
+      printf '[FAIL] %-9s %s\n' "$sec" "$msg" >> "$REPORT" ;;
+    INFO$'\t'*) sec=${line#INFO$'\t'}; msg=${sec#*$'\t'}; sec=${sec%%$'\t'*}
+      printf '%s[info]%s %-9s %s\n' "$C_INFO" "$C_RESET" "$sec" "$msg"
+      printf '[info] %-9s %s\n' "$sec" "$msg" >> "$REPORT" ;;
+    '#### '*) printf '\n%s%s%s\n' "$C_HEAD" "$line" "$C_RESET"; printf '\n%s\n' "$line" >> "$REPORT" ;;
+    *) printf '%s\n' "$line"; printf '%s\n' "$line" >> "$REPORT" ;;
+  esac
+done <<<"$RAW"
+
+SUMMARY=$(printf 'Summary: %d pass, %d warn, %d fail' "$n_pass" "$n_warn" "$n_fail")
+printf '\n%s%s%s\n' "$C_HEAD" "$SUMMARY" "$C_RESET"
+printf '\n%s\n' "$SUMMARY" >> "$REPORT"
+echo "$SCRIPT_NAME: report saved to $REPORT" >&2
+[ -s "${REPORT}.err" ] || rm -f "${REPORT}.err"
+
+[ "$n_fail" -eq 0 ] && exit 0 || exit 1
