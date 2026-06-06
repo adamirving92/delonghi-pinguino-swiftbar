@@ -604,3 +604,32 @@ Commands write:
 - `set_silent_function` for silent mode
 
 Other models may expose different properties or value ranges. Use `./aircon raw` to inspect them.
+
+## FPP audit helper (`fpp-audit`)
+
+`fpp-audit` is a standalone, **read-only** SSH auditor for a Falcon Player
+([FPP](https://github.com/FalconChristmas/fpp)) host such as the `manor`
+controller. It logs in over SSH, runs security/health/config checks on the
+device, and writes a timestamped report locally with a `PASS`/`WARN`/`FAIL`
+summary. It never changes anything on the device.
+
+```bash
+./fpp-audit manor                 # audit host "manor" as the default fpp user
+./fpp-audit fpp@manor.local -p 22 # explicit user + port
+./fpp-audit manor -i ~/.ssh/fpp_ed25519
+./fpp-audit --help                # full options
+```
+
+Run it from a machine on the **same network** as the FPP box (it needs a
+route to the host and an SSH login). It covers:
+
+- **Security** — pending OS/security updates, `sshd` `PermitRootLogin`/
+  `PasswordAuthentication`, default `fpp/falcon` credential check, FPP web-UI
+  password, listening services, firewall, recent failed logins.
+- **Health** — `fppd` service state, load/memory/disk, read-only-root and SD
+  card / kernel I/O errors, Raspberry Pi under-voltage & throttling, SoC
+  temperature, NTP time sync, and error lines in recent `fppd` logs.
+- **Config/inventory** — FPP version & branch, board/OS, FPP mode, installed
+  plugins, channel outputs / E1.31 universes, playlists and schedule.
+
+Exit status is `0` when there are no `FAIL` findings, `1` otherwise.
